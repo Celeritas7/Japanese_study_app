@@ -229,15 +229,23 @@
         await this.loadAllData();
       }
 
+      captureHeldWork() {
+        if (!this.user?.id) return null;
+        try { this.saveCanvasData(); } catch {}
+        const ink = this.canvasImageData;
+        const hasInk = ink && (!ink.data || ink.data.some((value, index) => index % 4 === 3 && value > 0));
+        if (!hasInk && !this.studyWords.length && !this.srsWords.length && !this.srsAnswers.length &&
+            !this.storyAlertTarget && !this.storyAlertComment.trim() && !this.selectedLevel) return null;
+        const fields = ['canvasImageData','studyWords','currentIndex','revealStep','selectedTestType','showContext','studyWordLimit',
+          'currentTab','studyView','selectedLevel','selectedWeekDay','selectedCategory','srsConfig','srsView','srsWords','srsCurrentIndex','srsAnswers','srsOptions',
+          'srsSelectedAnswer','srsShowResult','storyAlertTarget','storyAlertComment','storyAlertType'];
+        return { owner: this.user.id, state: Object.fromEntries(fields.map(key => [key,
+          key === 'canvasImageData' ? this[key] : structuredClone(this[key])])) };
+      }
+
       holdTechnical() {
-        if (this.user?.id) {
-          try { this.saveCanvasData(); } catch {}
-          const fields = ['canvasImageData','studyWords','currentIndex','revealStep','selectedTestType',
-            'currentTab','studyView','selectedLevel','selectedWeekDay','selectedCategory','srsView','srsWords','srsCurrentIndex','srsAnswers','srsOptions',
-            'srsSelectedAnswer','srsShowResult','storyAlertTarget','storyAlertComment','storyAlertType'];
-          this.retainedWork.push({ owner: this.user.id,
-            state: Object.fromEntries(fields.map(key => [key, this[key]])) });
-        }
+        const held = this.captureHeldWork();
+        if (held) this.retainedWork.push(held);
         this.accessEpoch++;
         this.user = null; this.vocabulary = []; this.markings = {};
         this.storyGroups = []; this.stories = []; this.similarGroups = [];
@@ -259,7 +267,11 @@
         try {
           const result = await access.run(owner, () => held.state);
           if (result.current() && epoch === this.accessEpoch && this.user?.id === owner) {
-            Object.assign(this, result.value); this.accessMessage = 'Restored your retained study work.'; this.render();
+            const current = this.captureHeldWork();
+            if (current) this.retainedWork.push(current);
+            Object.assign(this, Object.fromEntries(Object.entries(result.value).map(([key, value]) =>
+              [key, key === 'canvasImageData' ? value : structuredClone(value)])));
+            this.accessMessage = 'Restored your retained study work.'; this.render();
           }
         } catch { /* Retain the original work without assigning it to a different account. */ }
       }
@@ -312,12 +324,20 @@
         }
       }
 
-      writeFailed(error, epoch) {
-        if (epoch !== this.accessEpoch) return;
+      renderAfterWrite(epoch, owner) {
+        if (epoch !== this.accessEpoch || this.user?.id !== owner) return;
+        // The learner may have moved to another word and drawn while a write
+        // was in flight. Preserve that current canvas before replacing its DOM.
+        try { this.saveCanvasData(); } catch {}
+        this.render();
+      }
+
+      writeFailed(error, epoch, owner) {
+        if (epoch !== this.accessEpoch || this.user?.id !== owner) return;
         this.accessMessage = error.code === 'TECHNICAL_LOCAL_RETENTION_FAILED' ?
           'This edit could not be stored. Keep this tab open and restore device storage before continuing.' :
           'This edit is not confirmed. It is retained on this device; review saved results before trying this item again.';
-        this.render();
+        this.renderAfterWrite(epoch, owner);
       }
 
       // ===== HELPERS =====
@@ -394,9 +414,9 @@
             rows => Array.isArray(rows) && (deletion ? rows.every(row => row.user_id === owner && row.kanji === kanji) :
               rows.length === 1 && rows[0].user_id === owner && rows[0].kanji === kanji && rows[0].marking === newMarking));
           if (result.current() && epoch === this.accessEpoch && this.user?.id === owner) {
-            this.markings[kanji] = newMarking; this.accessMessage = ''; this.render();
+            this.markings[kanji] = newMarking; this.accessMessage = ''; this.renderAfterWrite(epoch, owner);
           }
-        } catch (error) { this.writeFailed(error, epoch); }
+        } catch (error) { this.writeFailed(error, epoch, owner); }
       }
 
       // ===== NAVIGATION =====
@@ -679,20 +699,15 @@
         
         this.attachEventListeners();
         
-        // Initialize canvas if on writing test
-        if (this.selectedTestType === 'writing' && this.studyView === 'flashcard') {
+        // Only the still-current rendered canvas may be initialized. An older
+        // callback must not clear a newer word/account's drawing.
+        if ((this.currentTab === 'study' && this.selectedTestType === 'writing' && this.studyView === 'flashcard') ||
+            (this.currentTab === 'srs' && this.srsConfig.testType === 'writing' && this.srsView === 'test')) {
+          const epoch = this.accessEpoch, owner = this.user.id;
+          const canvas = document.getElementById('writingCanvas');
           setTimeout(() => {
-            this.initCanvas();
-            // Restore canvas data if exists
-            if (this.canvasImageData) {
-              this.restoreCanvasData();
-            }
-          }, 50);
-        }
-        
-        // Initialize canvas for SRS writing test
-        if (this.currentTab === 'srs' && this.srsConfig.testType === 'writing' && this.srsView === 'test') {
-          setTimeout(() => {
+            if (epoch !== this.accessEpoch || this.user?.id !== owner || !canvas ||
+                document.getElementById('writingCanvas') !== canvas) return;
             this.initCanvas();
             if (this.canvasImageData) {
               this.restoreCanvasData();
@@ -2051,17 +2066,18 @@
         const comment = this.storyAlertComment, alertType = this.storyAlertType;
         const body = { user_id: owner, kanji: target.kanji, group_kanji: target.groupKanji || null,
           alert_type: alertType, comment: comment.trim(), source: target.source || 'overlay', created_at: new Date().toISOString() };
-        this.storyAlertSaving = true; this.render();
+        this.storyAlertSaving = true; this.renderAfterWrite(epoch, owner);
         try {
           const result = await access.mutate(owner, { target: `story-alert:${target.kanji}:${target.groupKanji || ''}`,
             table: 'japanese_story_alerts', method: 'POST', body },
-            rows => Array.isArray(rows) && rows.length === 1 && rows[0].user_id === owner && rows[0].kanji === target.kanji);
+            rows => Array.isArray(rows) && rows.length === 1 &&
+              ['user_id','kanji','group_kanji','alert_type','comment','source'].every(key => rows[0][key] === body[key]));
           if (result.current() && epoch === this.accessEpoch && this.user?.id === owner &&
               this.storyAlertTarget === target && this.storyAlertComment === comment && this.storyAlertType === alertType) {
             this.storyAlertTarget = null; this.accessMessage = 'Your story alert was saved.';
           }
-        } catch (error) { this.writeFailed(error, epoch); }
-        finally { if (epoch === this.accessEpoch) { this.storyAlertSaving = false; this.render(); } }
+        } catch (error) { this.writeFailed(error, epoch, owner); }
+        finally { if (epoch === this.accessEpoch) { this.storyAlertSaving = false; this.renderAfterWrite(epoch, owner); } }
       }
 
       renderStoryAlertForm() {
@@ -2460,8 +2476,9 @@
         try {
           await access.mutate(owner, { target: `mistake:${word.kanji}:${testType}:${body.test_date}`,
             table: 'japanese_daily_test_log', method: 'POST', body },
-            rows => Array.isArray(rows) && rows.length === 1 && rows[0].user_id === owner && rows[0].kanji === word.kanji);
-        } catch (error) { this.writeFailed(error, epoch); }
+            rows => Array.isArray(rows) && rows.length === 1 &&
+              ['user_id','kanji','test_type','test_date','is_correct','rating'].every(key => rows[0][key] === body[key]));
+        } catch (error) { this.writeFailed(error, epoch, owner); }
       }
 
       // ===== STORIES TAB =====
