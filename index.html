@@ -11,7 +11,7 @@
   
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect fill='%23059669' rx='20' width='100' height='100'/><text x='50' y='55' font-size='40' text-anchor='middle' fill='white' font-weight='bold'>学</text></svg>">
   
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -93,13 +93,21 @@
   </style>
 </head>
 <body class="bg-slate-900 min-h-screen">
+  <p id="technicalStatus" role="status" style="padding:0.5rem;text-align:center;color:#fbbf24"></p>
+  <button id="restoreTechnicalWork" hidden onclick="app.restoreHeldWork()" style="padding:0.5rem;color:white">Restore retained study</button>
   <div id="app"></div>
 
   <script type="module">
+    import { createLegacyAccess } from './ol3c/technical-client.mjs';
     // ===== SUPABASE CONFIG =====
     const SUPABASE_URL = 'https://ulgrfumbwjovbjzjiems.supabase.co';
     const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVsZ3JmdW1id2pvdmJqemppZW1zIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjczNzIyNjcsImV4cCI6MjA4Mjk0ODI2N30.ix5Vh4Y3GXNbQbzVtTD_WSko0L3cr5q_eCnTuDEMh7M';
     const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    const access = createLegacyAccess({ client: supabase, publicKey: SUPABASE_ANON_KEY, namespace: 'japanese-study',
+      resources: { japanese_vocabulary: ['GET'], japanese_user_markings: ['GET','POST','DELETE'],
+        japanese_kanji_story_groups: ['GET'], japanese_kanji_stories: ['GET'], japanese_kanji_similar_groups: ['GET'],
+        japanese_story_alerts: ['POST'], japanese_daily_test_log: ['POST'] },
+      onInvalidate: () => window.app?.holdTechnical() });
     // Store on window for reliable access in async callbacks
     window.sb = supabase;
     
@@ -140,6 +148,40 @@
     }
     
     // ===== MAIN APP =====
+
+    // Require exact visible row counts on every page, not a short-page guess.
+    // Advance by the number actually returned (the gateway may cap the limit).
+    // A missing count, duplicate key, owner mismatch or count drift is a hold,
+    // never an empty/default marking collection. This is not a DB snapshot.
+    async function readCompleteStudyPages(scope, table, {select, order, filter='', identify}) {
+      const rows = [], keys = new Set();
+      let expected = null;
+      const invalid = () => { throw Object.assign(Error('Study collection is incomplete; retry the verified load.'), {code:'TECHNICAL_COLLECTION_INCOMPLETE'}); };
+      for (;;) {
+        const {data, total} = await scope.request(table, {
+          query: `select=${select}&order=${order}${filter}&offset=${rows.length}&limit=500`,
+          prefer: 'count=exact'
+        });
+        if (!Number.isSafeInteger(total) || total < 0 || total > 100000 ||
+            (expected !== null && total !== expected) || !Array.isArray(data) ||
+            data.length > 500 || rows.length + data.length > total) invalid();
+        expected = total;
+        for (const row of data) {
+          const key = identify(row);
+          if (typeof key !== 'string' || !key || keys.has(key)) invalid();
+          keys.add(key); rows.push(row);
+        }
+        if (rows.length === expected) return rows;
+        if (!data.length) invalid();
+      }
+    }
+    const studyVocabularyKey = row => row &&
+      (Number.isSafeInteger(row.id) || typeof row.id === 'string' && row.id.length > 0)
+        ? String(row.id) : null;
+    const studyMarkingKey = (row, owner) => row && row.user_id === owner &&
+      typeof row.kanji === 'string' && row.kanji.length > 0 &&
+      Number.isInteger(row.marking) && row.marking >= 0 && row.marking <= 5 ? row.kanji : null;
+
     class JLPTStudyApp {
       constructor() {
         this.user = null;
@@ -211,163 +253,136 @@
       }
       
       async init() {
+        this.accessEpoch = 0; this.accessMessage = ''; this.technicalPaused = false;
+        this.retainedWork = [];
         this.render();
-        
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session) this.user = session.user;
-        
         supabase.auth.onAuthStateChange((event, session) => {
-          this.user = session?.user || null;
-          if (event === 'SIGNED_IN') this.loadAllData();
-          this.render();
+          if (event !== 'INITIAL_SESSION' && session && !this.technicalPaused)
+            setTimeout(() => this.loadAllData(), 0);
         });
-        
-        if (this.user) await this.loadAllData();
-        
-        this.loading = false;
+        await this.loadAllData();
+      }
+
+      captureHeldWork() {
+        if (!this.user?.id) return null;
+        try { this.saveCanvasData(); } catch {}
+        const ink = this.canvasImageData;
+        const hasInk = ink && (!ink.data || ink.data.some((value, index) => index % 4 === 3 && value > 0));
+        if (!hasInk && !this.studyWords.length && !this.srsWords.length && !this.srsAnswers.length &&
+            !this.storyAlertTarget && !this.storyAlertComment.trim() && !this.selectedLevel) return null;
+        const fields = ['canvasImageData','studyWords','currentIndex','revealStep','selectedTestType','showContext','studyWordLimit',
+          'currentTab','studyView','selectedLevel','selectedWeekDay','selectedCategory','srsConfig','srsView','srsWords','srsCurrentIndex','srsAnswers','srsOptions',
+          'srsSelectedAnswer','srsShowResult','storyAlertTarget','storyAlertComment','storyAlertType'];
+        return { owner: this.user.id, state: Object.fromEntries(fields.map(key => [key,
+          key === 'canvasImageData' ? this[key] : structuredClone(this[key])])) };
+      }
+
+      holdTechnical() {
+        const held = this.captureHeldWork();
+        if (held) this.retainedWork.push(held);
+        this.accessEpoch++;
+        this.user = null; this.vocabulary = []; this.markings = {};
+        this.storyGroups = []; this.stories = []; this.similarGroups = [];
+        this.studyWords = []; this.srsWords = []; this.srsAnswers = []; this.srsOptions = [];
+        this.canvasImageData = null; this.canvas = null; this.canvasCtx = null;
+        this.storyOverlay = null; this.storyAlertTarget = null; this.storyAlertComment = ''; this.storyAlertSaving = false;
+        this.storySearchResults = []; this.selectedStoryGroup = null; this.selectedSimilarGroup = null;
+        this.currentTab = 'study'; this.studyView = 'level'; this.srsView = 'setup';
+        this.selectedLevel = null; this.selectedWeekDay = null; this.selectedCategory = null;
+        this.loading = false; this.syncing = false;
+        this.accessMessage = 'Study access changed. Sign in again. Your retained writing and pending edits stay in this tab.';
         this.render();
       }
-      
-      // ===== AUTH =====
+
+      async restoreHeldWork() {
+        const owner = this.user?.id, epoch = this.accessEpoch;
+        const held = this.retainedWork.filter(item => item.owner === owner).at(-1);
+        if (!owner || !held) return;
+        try {
+          const result = await access.run(owner, () => held.state);
+          if (result.current() && epoch === this.accessEpoch && this.user?.id === owner) {
+            const current = this.captureHeldWork();
+            if (current) this.retainedWork.push(current);
+            Object.assign(this, Object.fromEntries(Object.entries(result.value).map(([key, value]) =>
+              [key, key === 'canvasImageData' ? value : structuredClone(value)])));
+            this.accessMessage = 'Restored your retained study work.'; this.render();
+          }
+        } catch { /* Retain the original work without assigning it to a different account. */ }
+      }
+
       async signInWithGoogle() {
-        const { error } = await supabase.auth.signInWithOAuth({
-          provider: 'google',
-          options: { redirectTo: window.location.origin + window.location.pathname }
-        });
-        if (error) alert('Login failed: ' + error.message);
+        this.technicalPaused = false;
+        const { error } = await supabase.auth.signInWithOAuth({ provider: 'google',
+          options: { redirectTo: window.location.origin + window.location.pathname } });
+        if (error) { this.accessMessage = 'Sign-in could not be opened. Please retry.'; this.render(); }
       }
-      
+
       async signOut() {
-        await supabase.auth.signOut();
-        this.user = null;
-        this.currentTab = 'study';
-        this.studyView = 'level';
-        this.render();
+        this.technicalPaused = true;
+        access.invalidate({ reason: 'LOCAL_SIGN_OUT' });
+        const { error } = await supabase.auth.signOut();
+        if (error) { this.accessMessage = 'Sign-out is not confirmed. Retry before another account uses this page.'; this.render(); }
       }
-      
-      // ===== DATA LOADING =====
+
       async loadAllData() {
+        if (this.technicalPaused) return;
+        const epoch = this.accessEpoch;
         this.syncing = true;
-        this.render();
-        
-        await this.loadVocabulary();
-        await this.loadMarkings();
-        await this.loadStoryGroups();
-        await this.loadStories();
-        await this.loadSimilarGroups();
-        
-        this.syncing = false;
-        this.render();
-      }
-      
-      async loadVocabulary() {
         try {
-          let allData = [];
-          let page = 0;
-          const pageSize = 1000;
-          
-          while (true) {
-            const { data, error } = await supabase
-              .from('japanese_vocabulary')
-              .select('*')
-              .range(page * pageSize, (page + 1) * pageSize - 1)
-              .order('id');
-            
-            if (error) { console.error('Vocabulary error:', error); break; }
-            if (!data || data.length === 0) break;
-            allData = allData.concat(data);
-            if (data.length < pageSize) break;
-            page++;
+          const result = await access.run(this.user?.id || null, async scope => {
+            async function pages(table) {
+              const rows = [];
+              for (let offset = 0;; offset += 1000) {
+                const { data } = await scope.request(table, { query: `select=*&order=id&offset=${offset}&limit=1000` });
+                rows.push(...data); if (data.length < 1000) return rows;
+              }
+            }
+            const vocabulary = await readCompleteStudyPages(scope, 'japanese_vocabulary', {
+              select:'*',order:'id.asc',identify:studyVocabularyKey });
+            const markings = await readCompleteStudyPages(scope, 'japanese_user_markings', {
+              select:'user_id,kanji,marking',order:'kanji.asc',filter:`&user_id=eq.${scope.uid}`,
+              identify:row=>studyMarkingKey(row,scope.uid) });
+            const { data: storyGroups } = await scope.request('japanese_kanji_story_groups', { query: 'select=*&order=group_number' });
+            const stories = await pages('japanese_kanji_stories');
+            const { data: similarGroups } = await scope.request('japanese_kanji_similar_groups', { query: 'select=*&order=id' });
+            return { vocabulary, markings, storyGroups, stories, similarGroups };
+          });
+          if (!result.current() || epoch !== this.accessEpoch || this.technicalPaused) return;
+          this.user = result.user;
+          this.vocabulary = result.value.vocabulary.map(row => ({ ...row, meaning: row.meaning_en || row.meaning || '',
+            weekDayLabel: getWeekDay(row.page_no).label, week: getWeekDay(row.page_no).week, day: getWeekDay(row.page_no).day }));
+          this.markings = Object.fromEntries(result.value.markings.map(row => [row.kanji, row.marking]));
+          this.storyGroups = result.value.storyGroups; this.stories = result.value.stories;
+          this.similarGroups = result.value.similarGroups; this.accessMessage = '';
+        } catch (error) {
+          if (epoch === this.accessEpoch) {
+            this.holdTechnical();
+            if(error.code==='TECHNICAL_COLLECTION_INCOMPLETE') {
+              this.accessMessage='The complete study collection could not be verified. Retry loading; your retained writing and pending edits are unchanged.';
+              this.render();
+            }
           }
-          
-          this.vocabulary = allData.map(row => ({
-            ...row,
-            meaning: row.meaning_en || row.meaning || '',
-            weekDayLabel: getWeekDay(row.page_no).label,
-            week: getWeekDay(row.page_no).week,
-            day: getWeekDay(row.page_no).day,
-          }));
-          console.log(`Loaded ${this.vocabulary.length} vocabulary words`);
-        } catch (err) {
-          console.error('loadVocabulary failed:', err);
-          this.vocabulary = [];
+        } finally {
+          if (epoch === this.accessEpoch) { this.loading = false; this.syncing = false; this.render(); }
         }
       }
-      
-      async loadMarkings() {
-        if (!this.user) return;
-        try {
-          const { data, error } = await supabase
-            .from('japanese_user_markings')
-            .select('kanji, marking')
-            .eq('user_id', this.user.id);
-          
-          if (error) { console.error('Markings error:', error); return; }
-          this.markings = {};
-          (data || []).forEach(r => this.markings[r.kanji] = r.marking);
-        } catch (err) {
-          console.error('loadMarkings failed:', err);
-          this.markings = {};
-        }
+
+      renderAfterWrite(epoch, owner) {
+        if (epoch !== this.accessEpoch || this.user?.id !== owner) return;
+        // The learner may have moved to another word and drawn while a write
+        // was in flight. Preserve that current canvas before replacing its DOM.
+        try { this.saveCanvasData(); } catch {}
+        this.render();
       }
-      
-      async loadStoryGroups() {
-        try {
-          const { data, error } = await supabase
-            .from('japanese_kanji_story_groups')
-            .select('*')
-            .order('group_number');
-          
-          if (error) { console.error('Story groups error:', error); this.storyGroups = []; return; }
-          this.storyGroups = data || [];
-        } catch (err) {
-          console.error('loadStoryGroups failed:', err);
-          this.storyGroups = [];
-        }
+
+      writeFailed(error, epoch, owner) {
+        if (epoch !== this.accessEpoch || this.user?.id !== owner) return;
+        this.accessMessage = error.code === 'TECHNICAL_LOCAL_RETENTION_FAILED' ?
+          'This edit could not be stored. Keep this tab open and restore device storage before continuing.' :
+          'This edit is not confirmed. It is retained on this device; review saved results before trying this item again.';
+        this.renderAfterWrite(epoch, owner);
       }
-      
-      async loadStories() {
-        try {
-          let allData = [];
-          let page = 0;
-          const pageSize = 1000;
-          
-          while (true) {
-            const { data, error } = await supabase
-              .from('japanese_kanji_stories')
-              .select('*')
-              .range(page * pageSize, (page + 1) * pageSize - 1)
-              .order('id');
-            
-            if (error) { console.error('Stories error:', error); break; }
-            if (!data || data.length === 0) break;
-            allData = allData.concat(data);
-            if (data.length < pageSize) break;
-            page++;
-          }
-          
-          this.stories = allData;
-        } catch (err) {
-          console.error('loadStories failed:', err);
-          this.stories = [];
-        }
-      }
-      
-      async loadSimilarGroups() {
-        try {
-          const { data, error } = await supabase
-            .from('japanese_kanji_similar_groups')
-            .select('*')
-            .order('id');
-          
-          if (error) { console.error('Similar groups error:', error); this.similarGroups = []; return; }
-          this.similarGroups = data || [];
-        } catch (err) {
-          console.error('loadSimilarGroups failed:', err);
-          this.similarGroups = [];
-        }
-      }
-      
+
       // ===== HELPERS =====
       getMarking(word) {
         return this.markings[word.kanji] || 0;
@@ -429,42 +444,24 @@
       
       // ===== MARKING UPDATE =====
       async updateMarking(kanji, newMarking) {
-        const oldMarking = this.markings[kanji] || 0;
-        this.markings[kanji] = newMarking;
-        this.render();
-        
-        if (!this.user) return;
-        
+        const owner = this.user?.id, epoch = this.accessEpoch;
+        if (!owner) return;
+        const body = { user_id: owner, kanji, marking: newMarking, updated_at: new Date().toISOString() };
+        const deletion = newMarking === 0;
         try {
-          const sb = window.sb;
-          let result;
-          
-          if (newMarking === 0) {
-            result = await sb.from('japanese_user_markings')
-              .delete()
-              .eq('user_id', this.user.id)
-              .eq('kanji', kanji);
-          } else {
-            result = await sb.from('japanese_user_markings').upsert({
-              user_id: this.user.id,
-              kanji: kanji,
-              marking: newMarking,
-              updated_at: new Date().toISOString()
-            }, { onConflict: 'user_id,kanji' });
+          const result = await access.mutate(owner, { target: `marking:${kanji}`, table: 'japanese_user_markings',
+            method: deletion ? 'DELETE' : 'POST',
+            query: deletion ? new URLSearchParams({ user_id: `eq.${owner}`, kanji: `eq.${kanji}` }).toString() : 'on_conflict=user_id,kanji',
+            body: deletion ? undefined : body,
+            prefer: deletion ? 'return=representation' : 'resolution=merge-duplicates,return=representation' },
+            rows => Array.isArray(rows) && (deletion ? rows.every(row => row.user_id === owner && row.kanji === kanji) :
+              rows.length === 1 && rows[0].user_id === owner && rows[0].kanji === kanji && rows[0].marking === newMarking));
+          if (result.current() && epoch === this.accessEpoch && this.user?.id === owner) {
+            this.markings[kanji] = newMarking; this.accessMessage = ''; this.renderAfterWrite(epoch, owner);
           }
-          
-          if (result.error) {
-            console.error('Update marking error:', result.error);
-            this.markings[kanji] = oldMarking;
-            this.render();
-          }
-        } catch (err) {
-          console.error('Update marking exception:', err);
-          this.markings[kanji] = oldMarking;
-          this.render();
-        }
+        } catch (error) { this.writeFailed(error, epoch, owner); }
       }
-      
+
       // ===== NAVIGATION =====
       selectTab(tab) {
         this.currentTab = tab;
@@ -710,6 +707,14 @@
       
       // ===== RENDER =====
       render() {
+        const status = document.getElementById('technicalStatus');
+        if (status) {
+          let retained = false;
+          try { retained = this.user && access.pending(this.user.id).length > 0; } catch {}
+          status.textContent = this.accessMessage || (retained ? 'Pending edits are retained on this device for review.' : '');
+        }
+        const restore = document.getElementById('restoreTechnicalWork');
+        if (restore) restore.hidden = !this.user || !this.retainedWork?.some(item => item.owner === this.user.id);
         const app = document.getElementById('app');
         
         if (this.loading) {
@@ -737,20 +742,15 @@
         
         this.attachEventListeners();
         
-        // Initialize canvas if on writing test
-        if (this.selectedTestType === 'writing' && this.studyView === 'flashcard') {
+        // Only the still-current rendered canvas may be initialized. An older
+        // callback must not clear a newer word/account's drawing.
+        if ((this.currentTab === 'study' && this.selectedTestType === 'writing' && this.studyView === 'flashcard') ||
+            (this.currentTab === 'srs' && this.srsConfig.testType === 'writing' && this.srsView === 'test')) {
+          const epoch = this.accessEpoch, owner = this.user.id;
+          const canvas = document.getElementById('writingCanvas');
           setTimeout(() => {
-            this.initCanvas();
-            // Restore canvas data if exists
-            if (this.canvasImageData) {
-              this.restoreCanvasData();
-            }
-          }, 50);
-        }
-        
-        // Initialize canvas for SRS writing test
-        if (this.currentTab === 'srs' && this.srsConfig.testType === 'writing' && this.srsView === 'test') {
-          setTimeout(() => {
+            if (epoch !== this.accessEpoch || this.user?.id !== owner || !canvas ||
+                document.getElementById('writingCanvas') !== canvas) return;
             this.initCanvas();
             if (this.canvasImageData) {
               this.restoreCanvasData();
@@ -2104,39 +2104,25 @@
       }
       
       async submitStoryAlert() {
-        if (!this.storyAlertTarget || !this.user) return;
-        this.storyAlertSaving = true;
-        this.render();
-        
+        const owner = this.user?.id, epoch = this.accessEpoch, target = this.storyAlertTarget;
+        if (!target || !owner || this.storyAlertSaving) return;
+        const comment = this.storyAlertComment, alertType = this.storyAlertType;
+        const body = { user_id: owner, kanji: target.kanji, group_kanji: target.groupKanji || null,
+          alert_type: alertType, comment: comment.trim(), source: target.source || 'overlay', created_at: new Date().toISOString() };
+        this.storyAlertSaving = true; this.renderAfterWrite(epoch, owner);
         try {
-          const sb = window.sb;
-          const { error } = await sb.from('japanese_story_alerts').insert({
-            user_id: this.user.id,
-            kanji: this.storyAlertTarget.kanji,
-            group_kanji: this.storyAlertTarget.groupKanji || null,
-            alert_type: this.storyAlertType,
-            comment: this.storyAlertComment.trim(),
-            source: this.storyAlertTarget.source || 'overlay',
-            created_at: new Date().toISOString()
-          });
-          
-          if (error) {
-            console.error('Story alert save error:', error);
-            alert('Failed to save alert. The table may not exist yet — ask Aniket to create japanese_story_alerts table.');
-          } else {
-            this.storyAlertTarget = null;
-            this.render();
-            // Brief success indicator
-            const el = document.getElementById('storyAlertSuccessMsg');
-            if (el) el.style.display = 'block';
+          const result = await access.mutate(owner, { target: `story-alert:${target.kanji}:${target.groupKanji || ''}`,
+            table: 'japanese_story_alerts', method: 'POST', body },
+            rows => Array.isArray(rows) && rows.length === 1 &&
+              ['user_id','kanji','group_kanji','alert_type','comment','source'].every(key => rows[0][key] === body[key]));
+          if (result.current() && epoch === this.accessEpoch && this.user?.id === owner &&
+              this.storyAlertTarget === target && this.storyAlertComment === comment && this.storyAlertType === alertType) {
+            this.storyAlertTarget = null; this.accessMessage = 'Your story alert was saved.';
           }
-        } catch (err) {
-          console.error('Story alert exception:', err);
-          alert('Error saving alert: ' + err.message);
-        }
-        this.storyAlertSaving = false;
+        } catch (error) { this.writeFailed(error, epoch, owner); }
+        finally { if (epoch === this.accessEpoch) { this.storyAlertSaving = false; this.renderAfterWrite(epoch, owner); } }
       }
-      
+
       renderStoryAlertForm() {
         if (!this.storyAlertTarget) return '';
         const { kanji, groupKanji } = this.storyAlertTarget;
@@ -2526,28 +2512,18 @@
       }
       
       async saveSRSMistake(word, testType, userAnswer) {
-        if (!this.user) return;
-        
+        const owner = this.user?.id, epoch = this.accessEpoch;
+        if (!owner) return;
+        const body = { user_id: owner, kanji: word.kanji, test_type: testType,
+          test_date: new Date().toISOString().split('T')[0], is_correct: false, rating: null, created_at: new Date().toISOString() };
         try {
-          const sb = window.sb;
-          const { error } = await sb
-            .from('japanese_daily_test_log')
-            .insert({
-              user_id: this.user.id,
-              kanji: word.kanji,
-              test_type: testType,
-              test_date: new Date().toISOString().split('T')[0],
-              is_correct: false,
-              rating: null,
-              created_at: new Date().toISOString()
-            });
-          
-          if (error) console.error('Save SRS mistake error:', error);
-        } catch (err) {
-          console.error('saveSRSMistake failed:', err);
-        }
+          await access.mutate(owner, { target: `mistake:${word.kanji}:${testType}:${body.test_date}`,
+            table: 'japanese_daily_test_log', method: 'POST', body },
+            rows => Array.isArray(rows) && rows.length === 1 &&
+              ['user_id','kanji','test_type','test_date','is_correct','rating'].every(key => rows[0][key] === body[key]));
+        } catch (error) { this.writeFailed(error, epoch, owner); }
       }
-      
+
       // ===== STORIES TAB =====
       renderStoriesTab() {
         if (this.selectedStoryGroup) return this.renderStoryDetail();
