@@ -120,6 +120,8 @@
     };
     
     // ===== MARKING CATEGORIES =====
+    // Display-only category; never use this value in a stored rating or mutation.
+    const HELD_MARKING = 6;
     const MARKING_CATEGORIES = {
       0: { label: 'Not Marked', color: 'bg-gray-500', lightColor: 'bg-gray-100', textColor: 'text-gray-700', icon: '○', border: 'border-gray-300' },
       1: { label: 'Monthly Review', color: 'bg-emerald-500', lightColor: 'bg-emerald-100', textColor: 'text-emerald-700', icon: '✓', border: 'border-emerald-400' },
@@ -127,6 +129,7 @@
       3: { label: "Can't Write", color: 'bg-orange-500', lightColor: 'bg-orange-100', textColor: 'text-orange-700', icon: '✍', border: 'border-orange-400' },
       4: { label: "Can't Use", color: 'bg-pink-500', lightColor: 'bg-pink-100', textColor: 'text-pink-700', icon: '🤔', border: 'border-pink-400' },
       5: { label: "Don't Know", color: 'bg-red-500', lightColor: 'bg-red-100', textColor: 'text-red-700', icon: '❌', border: 'border-red-400' },
+      [HELD_MARKING]: { label: 'Legacy marking held', color: 'bg-amber-600', lightColor: 'bg-amber-100', textColor: 'text-amber-900', icon: '!', border: 'border-amber-500' },
     };
     
     // ===== TEST TYPES =====
@@ -178,9 +181,15 @@
     const studyVocabularyKey = row => row &&
       (Number.isSafeInteger(row.id) || typeof row.id === 'string' && row.id.length > 0)
         ? String(row.id) : null;
+    const standardMarking = value => Number.isInteger(value) && value >= 0 && value <= 5;
+    // An authenticated, uniquely keyed historical scalar is still evidence.
+    // Preserve its exact value even when today's UI cannot classify it.
+    // Missing fields, malformed objects and wrong owners remain hard failures.
     const studyMarkingKey = (row, owner) => row && row.user_id === owner &&
       typeof row.kanji === 'string' && row.kanji.length > 0 &&
-      Number.isInteger(row.marking) && row.marking >= 0 && row.marking <= 5 ? row.kanji : null;
+      Object.hasOwn(row,'marking') &&
+      (row.marking === null || Number.isFinite(row.marking) ||
+        typeof row.marking === 'string' || typeof row.marking === 'boolean') ? row.kanji : null;
 
     class JLPTStudyApp {
       constructor() {
@@ -384,8 +393,13 @@
       }
 
       // ===== HELPERS =====
+      isHeldMarking(kanji) {
+        return Object.hasOwn(this.markings, kanji) && !standardMarking(this.markings[kanji]);
+      }
+
       getMarking(word) {
-        return this.markings[word.kanji] || 0;
+        if (this.isHeldMarking(word.kanji)) return HELD_MARKING;
+        return Object.hasOwn(this.markings, word.kanji) ? this.markings[word.kanji] : 0;
       }
       
       getWordsByLevel(level) {
@@ -445,7 +459,11 @@
       // ===== MARKING UPDATE =====
       async updateMarking(kanji, newMarking) {
         const owner = this.user?.id, epoch = this.accessEpoch;
-        if (!owner) return;
+        if (!owner || !standardMarking(newMarking)) return;
+        if (this.isHeldMarking(kanji)) {
+          this.accessMessage = 'Legacy marking retained unchanged; this word needs separate rating review.';
+          this.renderAfterWrite(epoch, owner); return;
+        }
         const body = { user_id: owner, kanji, marking: newMarking, updated_at: new Date().toISOString() };
         const deletion = newMarking === 0;
         try {
@@ -711,7 +729,9 @@
         if (status) {
           let retained = false;
           try { retained = this.user && access.pending(this.user.id).length > 0; } catch {}
-          status.textContent = this.accessMessage || (retained ? 'Pending edits are retained on this device for review.' : '');
+          const held = this.user ? Object.values(this.markings).filter(value=>!standardMarking(value)).length : 0;
+          status.textContent = [this.accessMessage || (retained ? 'Pending edits are retained on this device for review.' : ''),
+            held ? held + ' legacy marking record(s) retained unchanged; held ratings are excluded from normal categories and cannot be edited here.' : ''].filter(Boolean).join(' ');
         }
         const restore = document.getElementById('restoreTechnicalWork');
         if (restore) restore.hidden = !this.user || !this.retainedWork?.some(item => item.owner === this.user.id);
@@ -980,7 +1000,7 @@
               <!-- Marking Breakdown -->
               <div class="bg-slate-800 rounded-xl p-4 mb-4">
                 <h3 class="text-sm text-slate-400 mb-3">Tap category to filter</h3>
-                <div class="grid grid-cols-6 gap-2">
+                <div class="grid grid-cols-4 sm:grid-cols-7 gap-2">
                   ${Object.entries(MARKING_CATEGORIES).map(([k, v]) => `
                     <button data-category="${k}" class="category-btn text-center p-2 rounded-xl hover:bg-slate-700 ${stats.byMark[k] > 0 ? '' : 'opacity-50'}">
                       <div class="w-10 h-10 ${v.color} rounded-lg flex items-center justify-center mx-auto mb-1">
@@ -1081,8 +1101,8 @@
                             <p class="text-sm text-gray-600 truncate">${w.meaning}</p>
                           </div>
                           <div class="flex gap-1 ml-2">
-                            ${Object.entries(MARKING_CATEGORIES).map(([k, v]) => `
-                              <button data-mark-kanji="${kanjiEscaped}" data-mark-value="${m === parseInt(k) ? 0 : parseInt(k)}" 
+                            ${Object.entries(MARKING_CATEGORIES).filter(([k])=>standardMarking(Number(k))).map(([k, v]) => `
+                              <button ${m === HELD_MARKING ? 'disabled title="Legacy marking retained"' : ''} data-mark-kanji="${kanjiEscaped}" data-mark-value="${m === parseInt(k) ? 0 : parseInt(k)}" 
                                 class="w-8 h-8 rounded-lg flex items-center justify-center text-sm transition-all ${m === parseInt(k) ? v.color + ' ring-2 ring-gray-400' : 'bg-gray-100 hover:bg-gray-200'}">
                                 ${v.icon}
                               </button>
@@ -1172,8 +1192,8 @@
                 <div class="bg-slate-800 rounded-xl p-3 mb-4">
                   <p class="text-slate-400 text-xs text-center mb-2">Change Rating</p>
                   <div class="flex justify-center gap-2">
-                    ${Object.entries(MARKING_CATEGORIES).map(([k, v]) => `
-                      <button data-mark-kanji="${kanjiEscaped}" data-mark-value="${marking === parseInt(k) ? 0 : parseInt(k)}" 
+                    ${Object.entries(MARKING_CATEGORIES).filter(([k])=>standardMarking(Number(k))).map(([k, v]) => `
+                      <button ${marking === HELD_MARKING ? 'disabled title="Legacy marking retained"' : ''} data-mark-kanji="${kanjiEscaped}" data-mark-value="${marking === parseInt(k) ? 0 : parseInt(k)}" 
                         class="w-10 h-10 rounded-xl flex items-center justify-center transition-all ${marking === parseInt(k) ? v.color + ' ring-2 ring-white scale-110' : 'bg-slate-700 hover:bg-slate-600'}">
                         <span class="text-base">${v.icon}</span>
                       </button>
