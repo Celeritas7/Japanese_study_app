@@ -42,7 +42,7 @@ function fixture(storage = new MemoryStorage()) {
       const table = new URL(url).pathname.split('/').at(-1);
       const rows = init.method === 'POST' ? [JSON.parse(init.body)] : init.method === 'DELETE' ? [] :
         table === wordTable ? [{ id: 1, kanji: '試', hiragana: 'し', page_no: 12 }] :
-        table === markingTable ? [{ user_id: A, kanji: '試', marking: 2 }] : [];
+        table === markingTable ? [{ user_id: current.user.id, kanji: '試', marking: 2 }] : [];
       return counted(rows);
     } });
   const source = [...html.matchAll(/<script type="module">([\s\S]*?)<\/script>/g)][0][1]
